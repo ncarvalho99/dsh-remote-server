@@ -7,7 +7,7 @@
 // Verifies: Host online, Client connects over the relay, relay data sockets attached by both members,
 // resume leases acknowledged, and the tunnel surviving a Host control-socket drop (recovery hello).
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, openSync } from 'node:fs'
+import { closeSync, mkdtempSync, readFileSync, rmSync, openSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -58,8 +58,9 @@ const init = spawnSync(python, ['init_user.py', EMAIL, PASSWORD], { cwd: root, e
 if (init.status !== 0) throw new Error(`init_user failed: ${init.stderr}`)
 const port = await freePort()
 const relayLog = join(tmp, 'relay.log')
+const relayLogFd = openSync(relayLog, 'w')
 const relay = spawn(python, ['-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', String(port)],
-  { cwd: root, env, stdio: ['ignore', openSync(relayLog, 'w'), openSync(relayLog, 'a')] })
+  { cwd: root, env, stdio: ['ignore', relayLogFd, relayLogFd] })
 const serverUrl = `http://127.0.0.1:${port}`
 const relayText = () => readFileSync(relayLog, 'utf8')
 let host, client
@@ -69,8 +70,21 @@ try {
   const config = resolveConfig({ serverUrl, forceRelay: true, logLevel: 'debug', codex: { enabled: false }, acp: { enabled: false } }, {})
 
   // A carrier-capable stub gateway makes the Host advertise harness.remote.*, so the Client keeps the connection.
-  const hostGateway = { supportsCarrier: true, async invoke() { return { ok: false, error: { code: 'UNAVAILABLE', message: 'e2e stub', details: {} } } } }
+  const hostGateway = {
+    supportsCarrier: true,
+    async invoke() { return { ok: false, error: { code: 'UNAVAILABLE', message: 'e2e stub', details: {} } } },
+    async dispatch(endpoint, payload) {
+      if (endpoint === 'session/list' && payload?.args?.__remoteCapabilityProbe) {
+        return { ok: false, error: { code: 'gateway/arguments-invalid', message: 'e2e probe', details: {} } }
+      }
+      return { ok: false, error: { code: 'UNAVAILABLE', message: 'e2e stub', details: {} } }
+    },
+    async open() {
+      return (async function* () { yield { type: 'ready' } })()
+    },
+  }
   host = new HostPluginRuntime(config, new IdentityStore({ directory: join(tmp, 'host') }), logger('host'), hostGateway)
+  host.setHarnessVersion?.('0.3.0-rc.4')
   await host.start()
   await host.authorizeHostWithAccount(EMAIL, PASSWORD)
   await waitFor('host online', () => /host \w+ online \(v[^,]+, attach=True, resume=True/.test(relayText()))
@@ -82,7 +96,14 @@ try {
   // dispatchRpc + openWireStream make the local gateway carrier-capable (required for remote mode).
   const gatewayStub = { async invoke() { return unavailable }, async dispatchRpc() { return unavailable },
     async openWireStream() { return (async function* () {})() } }
-  client = new ClientModeRuntime(config, clientIds, server, gatewayStub, logger('client'))
+  const clientHostStub = {
+    localHarnessVersion: () => '0.3.0-rc.4',
+    hostStatus: () => ({ configured: false, online: false, reconnecting: false, authorized: false, pairingHostOnly: false }),
+    hasUsableStoredAuthorization: async () => false,
+    hasStoredAuthorization: async () => false,
+    clearHostAuthorization: async () => {},
+  }
+  client = new ClientModeRuntime(config, clientIds, server, gatewayStub, logger('client'), clientHostStub)
   await client.start()
   await client.authorizeClientWithAccount(EMAIL, PASSWORD)
   const devices = await client.devices()
@@ -116,6 +137,7 @@ try {
   await client?.close?.().catch?.(() => undefined)
   await host?.stop?.().catch?.(() => undefined)
   relay.kill()
+  try { closeSync(relayLogFd) } catch {}
   await sleep(500)
   rmSync(tmp, { recursive: true, force: true, maxRetries: 5 })
 }
